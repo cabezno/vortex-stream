@@ -8,6 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'camera_service.dart';
 import 'device_capabilities.dart';
 import 'samba_mic.dart';
+import 'remote_whip.dart';
+import '../models/connection_config.dart' show WhipConfig;
 
 // =============================================================================
 // ConnectionService — manages WebRTC/WHIP connection to VortexEngine
@@ -67,6 +69,16 @@ class ConnectionService extends ChangeNotifier {
   // buffer and Opus PLC all come free from libwebrtc once the track exists.
   MediaStreamTrack?   _remoteAudioTrack;
   bool                _talkbackMuted = false;
+
+  // Remote mode (link v2): base https URL picked by happy eyeballs, pinned client and Bearer token.
+  // Null in LAN mode → plain http://ip:port as always.
+  Uri?          _remoteBase;
+  PinnedClient? _pinned;
+  String?       _bearer;
+  bool          get isRemote => _remoteBase != null;
+  http.Client   get _http => _pinned?.client ?? _plainHttp;
+  static final http.Client _plainHttp = http.Client();
+  Map<String, String> get _auth => _bearer != null ? {'Authorization': 'Bearer $_bearer'} : const {};
   bool                get talkbackMuted => _talkbackMuted;
 
   // Getters
@@ -106,7 +118,12 @@ class ConnectionService extends ChangeNotifier {
     required String sourceName,
     required MediaStream stream,
     required CameraService cameraService,
+    WhipConfig? remote,   // link v2 with isRemote → HTTPS + pin + Bearer from any network
   }) async {
+    _remoteBase    = null;
+    _pinned?.close();
+    _pinned        = null;
+    _bearer        = null;
     _engineIp      = engineIp;
     _enginePort    = enginePort;
     _sourceId      = sourceId;
@@ -120,8 +137,18 @@ class ConnectionService extends ChangeNotifier {
     notifyListeners();
 
     try {
+      if (remote != null && remote.isRemote) {
+        if (remote.expired) throw Exception('El link remoto venció. Pedile a SAMBA uno nuevo.');
+        _pinned = PinnedClient(remote.pin!);
+        _bearer = remote.token;
+        final pick = await pickRemote(remote.urls, _pinned!);
+        _remoteBase = pick.base;
+        _engineIp   = pick.base.host;
+        _enginePort = pick.base.port;
+        debugPrint('[SambaAir] remoto: uso ${pick.base} (huella verificada)');
+      }
       await _createPeerConnection(stream);
-      await saveSettings();
+      if (!isRemote) await saveSettings();   // a remote link is not the "last LAN engine"
     } catch (e) {
       _state        = ConnectionState.error;
       _errorMessage = e.toString();
@@ -208,7 +235,9 @@ class ConnectionService extends ChangeNotifier {
         final params = videoSender.parameters;
         if (params.encodings != null && params.encodings!.isNotEmpty) {
           for (final enc in params.encodings!) {
-            enc.minBitrate            = 3000000;  // 3 Mbps floor (LAN)
+            // 3 Mbps floor on the LAN; remotely (4G / internet) a floor that high would fight the uplink, so let GCC
+            // go down to 600 kbps.
+            enc.minBitrate            = isRemote ? 600000 : 3000000;
             enc.maxBitrate            = 12000000; // 12 Mbps cap (was 6: low once 1080p/4K really arrive)
             enc.maxFramerate          = 60;
             enc.scaleResolutionDownBy = 1.0;       // never downscale
@@ -261,16 +290,22 @@ class ConnectionService extends ChangeNotifier {
     // WHIP POST — send offer to VortexEngine
     // Timeout is 30 s: DTLS cert generation on first run can take up to 8 s,
     // plus ICE gathering (1-3 s) and Vulkan pipeline init (1-2 s).
-    final url = Uri.parse('http://$_engineIp:$_enginePort/whip/$_sourceId');
-    final response = await http.post(
+    final url = _remoteBase != null
+        ? _remoteBase!.resolve(Uri.encodeComponent(_sourceId))
+        : Uri.parse('http://$_engineIp:$_enginePort/whip/$_sourceId');
+    final response = await _http.post(
       url,
       headers: {
         'Content-Type': 'application/sdp',
         'X-Source-Name': Uri.encodeComponent(_sourceName),
+        ..._auth,
       },
       body: offerToSend,
     ).timeout(const Duration(seconds: 30));
 
+    if (response.statusCode == 401 && isRemote) {
+      throw Exception('SAMBA rechazó el link (token inválido o vencido). Pedí uno nuevo.');
+    }
     if (response.statusCode != 201 && response.statusCode != 200) {
       throw Exception('WHIP rejected: HTTP ${response.statusCode} — ${response.body}');
     }
@@ -512,6 +547,7 @@ class ConnectionService extends ChangeNotifier {
   }
 
   Future<void> _httpPing() async {
+    if (isRemote) return;   // /status is a LAN-only, unauthenticated endpoint; remotely the data channel pings
     try {
       final t0 = DateTime.now().millisecondsSinceEpoch;
       final r  = await http.get(
@@ -564,11 +600,18 @@ class ConnectionService extends ChangeNotifier {
 
     // WHIP DELETE to notify engine
     try {
-      await http.delete(
-        Uri.parse(_whipResourceUrl ?? 'http://$_engineIp:$_enginePort/whip/$_sourceId'),
+      await _http.delete(
+        Uri.parse(_whipResourceUrl ??
+            (_remoteBase?.resolve(Uri.encodeComponent(_sourceId)).toString()
+                ?? 'http://$_engineIp:$_enginePort/whip/$_sourceId')),
+        headers: _auth,
       ).timeout(const Duration(seconds: 3));
     } catch (_) {}
     _whipResourceUrl = null;
+    _pinned?.close();
+    _pinned     = null;
+    _remoteBase = null;
+    _bearer     = null;
 
     debugPrint('[SambaAir] Disconnected from engine.');
   }

@@ -402,6 +402,19 @@ class _HomePageState extends State<_HomePage> with WidgetsBindingObserver {
     final url   = result['url']!;
     ConnectionConfig cfg;
     Transport t;
+    // A pasted remote link (sambaair://j/…) carries its own transport, token and key, whatever item is selected.
+    final linked = url.trim().toLowerCase().startsWith('sambaair://') ? ConnectionConfig.tryParse(url) : null;
+    if (url.trim().toLowerCase().startsWith('sambaair://') && linked == null) {
+      _log('Link de SAMBA inválido o incompleto'); return;
+    }
+    if (linked != null) {
+      setState(() { _config = linked; _transport = linked.preferredTransport; });
+      LogService.instance.configure(host: linked.host, device: _camName);
+      _log(linked.whip?.isRemote == true
+          ? 'Link remoto de ${linked.host}: ${linked.whip!.urls.length} dirección(es), cifrado con huella'
+          : 'Link de ${linked.host}');
+      return;
+    }
     if (proto.contains('SRT')) {
       // Accept "IP:port" and also "srt://IP:port?..." (what SAMBA shows) — splitting the raw URL on ':'
       // used to make the host "srt".
@@ -440,7 +453,7 @@ class _HomePageState extends State<_HomePage> with WidgetsBindingObserver {
     if (proto == 'OMT')         return 'Puerto donde escucha el celular (ej. 5960)';
     if (proto.contains('SRT'))  return 'IP:puerto (ej. 192.168.1.2:8890)';
     if (proto.contains('RTMP')) return 'rtmp://ip/app/clave';
-    return 'http://ip:8080/whip/';
+    return 'http://ip:8080/whip/  ·  o pegá un link sambaair://';
   }
   String _urlHint(String proto) {
     if (proto == 'SBL')         return '192.168.1.2:8890';
@@ -531,6 +544,7 @@ class _HomePageState extends State<_HomePage> with WidgetsBindingObserver {
         sourceName:  devId,
         stream:      cam.stream!,
         cameraService: cam,
+        remote:      whip.isRemote ? whip : null,
       );
 
       // Listen for on_air changes
@@ -540,7 +554,9 @@ class _HomePageState extends State<_HomePage> with WidgetsBindingObserver {
 
       setState(() => _live = true);
       _setKeepAlive(true);
-      _log('WHIP conectado → ${cfg.host}');
+      _log(conn.isRemote
+          ? 'WHIP remoto conectado → ${cfg.host} (${conn.engineIp}, cifrado y verificado)'
+          : 'WHIP conectado → ${cfg.host}');
     } catch (e) {
       _log('WHIP error: $e');
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);

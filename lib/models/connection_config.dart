@@ -44,9 +44,28 @@ class OmtConfig {
   const OmtConfig({this.port = 5960, this.quality = 2});
 }
 
+/// WHIP. [url] is the LAN address (v1). Link v2 adds the REMOTE side: [urls] (IPv6 first, then public IPv4, all
+/// https), a Bearer [token], the server key [pin] ("sha256/<base64url SPKI>"), expiry [exp] (unix s) and [role].
+/// See PLAN-SAMBA-CONEXION-DIRECTA.md — «Formato de link remoto v2».
 class WhipConfig {
-  final String url;
-  const WhipConfig({required this.url});
+  final String       url;
+  final List<String> urls;
+  final String?      token;
+  final String?      pin;
+  final int?         exp;
+  final String       role;
+  const WhipConfig({
+    required this.url,
+    this.urls  = const [],
+    this.token,
+    this.pin,
+    this.exp,
+    this.role  = 'cam',
+  });
+
+  /// Remote mode needs all three: somewhere to go, a key to check, a token to show.
+  bool get isRemote => urls.isNotEmpty && pin != null && token != null;
+  bool get expired  => exp != null && DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp!;
 }
 
 class SrtConfig {
@@ -141,9 +160,21 @@ class ConnectionConfig {
       return null;
     }
 
+    // Shareable remote link (WhatsApp / mail): sambaair://j/<base64url of the same JSON as the QR>
+    var jsonText = raw;
+    if (trimmed.toLowerCase().startsWith('sambaair://j/')) {
+      try {
+        var b = trimmed.substring('sambaair://j/'.length).split(RegExp(r'[?#]')).first;
+        b = b.padRight(b.length + (4 - b.length % 4) % 4, '=');
+        jsonText = utf8.decode(base64Url.decode(b));
+      } catch (_) {
+        return null;
+      }
+    }
+
     try {
-      final j = jsonDecode(raw);
-      if (j is! Map || j['app'] != 'vortexcam') return null;
+      final j = jsonDecode(jsonText);
+      if (j is! Map || (j['app'] != 'vortexcam' && j['app'] != 'samba-air')) return null;
 
       WifiConfig? wifi;
       WhipConfig? whip;
@@ -158,8 +189,24 @@ class ConnectionConfig {
         if (ssid.isNotEmpty) wifi = WifiConfig(ssid: ssid, password: pass);
       }
       if (j['whip'] is Map) {
-        final url = (j['whip']['url'] ?? '').toString();
-        if (url.isNotEmpty) whip = WhipConfig(url: url);
+        final w    = j['whip'] as Map;
+        final url  = (w['url'] ?? '').toString();
+        // Remote URLs: only https (a remote link never falls back to plain HTTP).
+        final urls = (w['urls'] is List)
+            ? (w['urls'] as List).map((e) => e.toString()).where((u) => u.startsWith('https://')).toList()
+            : <String>[];
+        final token = (w['token'] ?? '').toString();
+        final pin   = (w['fp'] ?? '').toString();
+        if (url.isNotEmpty || urls.isNotEmpty) {
+          whip = WhipConfig(
+            url:   url.isNotEmpty ? url : urls.first,
+            urls:  urls,
+            token: token.isNotEmpty ? token : null,
+            pin:   pin.isNotEmpty ? pin : null,
+            exp:   (w['exp'] as num?)?.toInt(),
+            role:  (w['role'] ?? 'cam').toString(),
+          );
+        }
       }
       if (j['srt'] is Map) {
         final host = (j['srt']['host'] ?? '').toString();
