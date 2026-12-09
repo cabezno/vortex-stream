@@ -160,6 +160,11 @@ jobs:
                       "    }\n"
                   )
                   t = t.replace("android {", "android {" + cmake_block, 1)
+              # lintVitalRelease crashed inside lint itself (NoSuchMethodError in JavaDocParser, "this is a bug in lint")
+              # on main AND on branches from 2026-12-09 — the CI has no pubspec.lock, so a plugin's newer Java sources
+              # reached it. Lint is advisory, it does not change the APK: skip it on release builds.
+              if "checkReleaseBuilds" not in t and "android {" in t:
+                  t = t.replace("android {", "android {\n    lint {\n        checkReleaseBuilds = false\n    }\n", 1)
               # Real SRT for Cámara → SAMBA (VortexCamPlugin.SrtSocket): libsrt 1.5 + Kotlin bindings, Apache-2.0
               # (libsrt MPL-2.0), with .so for arm64-v8a AND armeabi-v7a (the Galaxy A10 is 32-bit only).
               if "srtdroid" not in t:
